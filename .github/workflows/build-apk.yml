@@ -3,6 +3,9 @@ name: Build ClipBridge Android APK
 on:
   push:
     branches: [main]
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-apk.yml'
   workflow_dispatch:
 
 permissions:
@@ -21,12 +24,25 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Generate Release Signing Keystore
+        run: |
+          keytool -genkeypair \
+            -v \
+            -keystore android/app/release.keystore \
+            -alias clipbridge \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass clipbridgepass \
+            -keypass clipbridgepass \
+            -dname "CN=ClipBridge, OU=Mobile, O=ClipBridge, L=GeneralSantos, S=SouthCotabato, C=PH"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Accept Android SDK Licenses & Build APK
+      - name: Accept Android SDK Licenses & Build Signed Release APK
         run: |
           if [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
@@ -44,5 +60,5 @@ jobs:
           else
             gh release create v1.0.0 ClipBridge.apk \
               --title "ClipBridge Samsung Tablet App" \
-              --notes "Lightweight background Android companion app for ClipBridge. Keeps WebRTC live and copies incoming iPhone photos directly to the Android clipboard while you stay full-screen in Samsung Notes."
+              --notes "Lightweight background Android companion app for ClipBridge."
           fi

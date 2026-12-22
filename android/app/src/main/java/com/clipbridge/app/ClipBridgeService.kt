@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.MutableContextWrapper
 import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -23,6 +24,9 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.provider.Settings
 import android.util.Base64
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -37,11 +41,8 @@ class ClipBridgeService : Service() {
 
     companion object {
         private const val CHANNEL_BG = "clipbridge_bg_service"
-        private const val CHANNEL_ALERT = "clipbridge_clip_alert"
         private const val NOTIF_ID = 1001
-        private const val ALERT_NOTIF_ID = 1002
         const val ACTION_STOP = "com.clipbridge.app.ACTION_STOP"
-        const val ACTION_COPY_LATEST = "com.clipbridge.app.ACTION_COPY_LATEST"
         private const val WEB_APP_URL = "https://mioshi15.github.io/clipbridge/"
 
         private var mutableContext: MutableContextWrapper? = null
@@ -50,7 +51,6 @@ class ClipBridgeService : Service() {
 
         var currentActivity: WeakReference<MainActivity>? = null
         var pendingFileCallback: ValueCallback<Array<Uri>>? = null
-        private var latestPendingClip: ClipData? = null
 
         var currentRoomLabel: String = "------"
         var currentStatusLabel: String = "Listening in background"
@@ -141,17 +141,10 @@ class ClipBridgeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_COPY_LATEST -> {
-                latestPendingClip?.let { clip ->
-                    writeClipNow(applicationContext, clip, isImage = true, showFallbackNotif = false)
-                }
-            }
+        if (intent?.action == ACTION_STOP) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
         }
         startInForeground()
         sharedWebView?.resumeTimers()
@@ -177,15 +170,7 @@ class ClipBridgeService : Service() {
                 description = "Keeps ClipBridge awake while you take notes in Samsung Notes"
                 setShowBadge(false)
             }
-            val alertChannel = NotificationChannel(
-                CHANNEL_ALERT,
-                "ClipBridge Incoming Clips",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Tap-to-copy fallback if background clipboard access is restricted"
-            }
             nm.createNotificationChannel(bgChannel)
-            nm.createNotificationChannel(alertChannel)
         }
     }
 
@@ -223,13 +208,7 @@ class ClipBridgeService : Service() {
             .setContentText(currentStatusLabel)
             .setContentIntent(openPending)
             .setOngoing(true)
-            .addAction(
-                Notification.Action.Builder(
-                    null,
-                    "Stop",
-                    stopPending
-                ).build()
-            )
+            .addAction(Notification.Action.Builder(null, "Stop", stopPending).build())
             .build()
     }
 
@@ -301,37 +280,28 @@ class ClipBridgeService : Service() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 appContext.startActivity(intent)
-            } catch (_: Throwable) {
-                try {
-                    val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    appContext.startActivity(fallback)
-                } catch (_: Throwable) {}
-            }
+            } catch (_: Throwable) {}
         }
 
         @JavascriptInterface
         fun isAccessibilityEnabled(): Boolean {
-            if (ClipBridgeAccessibilityService.instance != null) return true
-            val enabled = Settings.Secure.getString(
-                appContext.contentResolver,
-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-            ) ?: return false
-            return enabled.contains(appContext.packageName)
+            return Settings.canDrawOverlays(appContext)
         }
 
         @JavascriptInterface
         fun openAccessibilitySettings() {
             try {
-                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${appContext.packageName}")
+                ).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 appContext.startActivity(intent)
                 mainHandler.post {
                     Toast.makeText(
                         appContext,
-                        "Turn ON 'ClipBridge Background Clipboard' for hands-free background paste",
+                        "Allow 'Appear on top' for ClipBridge so it can copy photos in the background",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -354,8 +324,7 @@ class ClipBridgeService : Service() {
         fun copyText(text: String) {
             mainHandler.post {
                 val clip = ClipData.newPlainText("ClipBridge", text)
-                latestPendingClip = clip
-                writeClipNow(appContext, clip, isImage = false, showFallbackNotif = true)
+                writeClipWithOverlayFocus(appContext, clip, isImage = false)
             }
         }
 
@@ -373,7 +342,6 @@ class ClipBridgeService : Service() {
                 val outFile = File(clipsDir, fileName)
                 outFile.writeBytes(bytes)
 
-                // Prune older cached clips (keep newest 5)
                 clipsDir.listFiles()
                     ?.sortedByDescending { it.lastModified() }
                     ?.drop(5)
@@ -382,71 +350,77 @@ class ClipBridgeService : Service() {
                 val uri = Uri.parse("content://${ClipContentProvider.AUTHORITY}/$fileName")
                 mainHandler.post {
                     val clip = ClipData.newUri(appContext.contentResolver, "ClipBridge Photo", uri)
-                    latestPendingClip = clip
-                    writeClipNow(appContext, clip, isImage = true, showFallbackNotif = true)
+                    writeClipWithOverlayFocus(appContext, clip, isImage = true)
                 }
             } catch (e: Throwable) {
                 mainHandler.post {
-                    Toast.makeText(appContext, "Clipboard decode error: ${e.message}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(appContext, "Clipboard error: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             }
         }
     }
 }
 
-private fun writeClipNow(
-    appContext: Context,
-    clip: ClipData,
-    isImage: Boolean,
-    showFallbackNotif: Boolean
-) {
-    // 1. Prefer AccessibilityService context if enabled (100% whitelisted by Android in background)
-    var succeeded = ClipBridgeAccessibilityService.instance?.writeClipFromBackground(clip) == true
+private fun writeClipWithOverlayFocus(appContext: Context, clip: ClipData, isImage: Boolean) {
+    val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    val label = if (isImage) "📋 Photo on clipboard! Paste in Notes" else "📋 Text copied to clipboard!"
 
-    // 2. Otherwise write directly via application ClipboardManager
-    if (!succeeded) {
-        succeeded = try {
-            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(clip)
-            true
+    // If Appear-on-top is granted, briefly attach a 1x1 invisible focusable window for 40ms
+    // so Android 13-15 grants window focus for setPrimaryClip without interrupting Samsung Notes.
+    if (Settings.canDrawOverlays(appContext)) {
+        try {
+            val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val focusView = View(appContext).apply {
+                isFocusable = true
+                isFocusableInTouchMode = true
+            }
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+            val params = WindowManager.LayoutParams(
+                1,
+                1,
+                type,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+            }
+            wm.addView(focusView, params)
+            focusView.requestFocus()
+            focusView.postDelayed({
+                runCatching { cm.setPrimaryClip(clip) }
+                runCatching { wm.removeView(focusView) }
+                vibrateBrief(appContext)
+                Toast.makeText(appContext, label, Toast.LENGTH_SHORT).show()
+            }, 40)
+            return
         } catch (_: Throwable) {
-            false
+            // Fall through to direct write
         }
     }
 
+    val ok = try {
+        cm.setPrimaryClip(clip)
+        true
+    } catch (_: Throwable) {
+        false
+    }
     vibrateBrief(appContext)
-
-    if (succeeded) {
-        val label = if (isImage) "📋 Photo on clipboard! Paste in Notes" else "📋 Text copied to clipboard!"
+    if (ok) {
         Toast.makeText(appContext, label, Toast.LENGTH_SHORT).show()
-    } else if (showFallbackNotif) {
-        // Fallback heads-up notification if One UI blocked background write before Accessibility was enabled
-        val openIntent = Intent(appContext, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-        }
-        val pending = PendingIntent.getActivity(
+    } else {
+        Toast.makeText(
             appContext,
-            99,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(appContext, "clipbridge_clip_alert")
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(appContext)
-        }
-        nm.notify(
-            1002,
-            builder
-                .setSmallIcon(android.R.drawable.ic_menu_gallery)
-                .setContentTitle("Photo arrived from iPhone")
-                .setContentText("Enable ClipBridge Background Clipboard once for auto-paste")
-                .setContentIntent(pending)
-                .setAutoCancel(true)
-                .build()
-        )
+            "Tap '2. Allow Background Clipboard' inside ClipBridge once",
+            Toast.LENGTH_LONG
+        ).show()
     }
 }
 
