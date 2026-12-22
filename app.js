@@ -1,10 +1,14 @@
 /* ClipBridge — Live Peer-to-Peer Shared Clipboard (iPhone <-> Samsung Tablet) */
 (() => {
   const ROOM_STORAGE_KEY = 'clipbridge_room_v1';
+  const COMPRESS_STORAGE_KEY = 'clipbridge_compress_v1';
+  const AUTOCOPY_STORAGE_KEY = 'clipbridge_autocopy_v1';
   const PEER_PREFIX = 'clipbridge-p2p-v1-';
   const MAX_SLOTS = 3; // Supports iPhone + Samsung Tablet (+ optional laptop)
   const CHUNK_SIZE = 64 * 1024; // 64 KB chunks keep Safari & Android WebRTC buffers stable
   const MAX_BUFFER_BYTES = 1024 * 1024; // 1 MB SCTP backpressure threshold
+  const MAX_IMAGE_DIMENSION = 2048; // Sharp 2K max edge for textbook pages & screenshots
+  const JPEG_QUALITY = 0.84;
 
   const els = {
     statusDot: document.getElementById('statusDot'),
@@ -30,6 +34,12 @@
     emptyState: document.getElementById('emptyState'),
     clearFeedBtn: document.getElementById('clearFeedBtn'),
     httpsWarning: document.getElementById('httpsWarning'),
+    compressBtn: document.getElementById('compressBtn'),
+    compressIcon: document.getElementById('compressIcon'),
+    compressLabel: document.getElementById('compressLabel'),
+    autoCopyBtn: document.getElementById('autoCopyBtn'),
+    autoCopyIcon: document.getElementById('autoCopyIcon'),
+    autoCopyLabel: document.getElementById('autoCopyLabel'),
     wakeLockBtn: document.getElementById('wakeLockBtn'),
     wakeLockIcon: document.getElementById('wakeLockIcon'),
     wakeLockLabel: document.getElementById('wakeLockLabel'),
@@ -45,6 +55,9 @@
   let discoveryTimer = null;
   let wakeLockSentinel = null;
   let wantWakeLock = false;
+  let pendingAutoCopyId = null;
+  let compressEnabled = localStorage.getItem(COMPRESS_STORAGE_KEY) !== '0';
+  let autoCopyEnabled = localStorage.getItem(AUTOCOPY_STORAGE_KEY) !== '0';
 
   // Map<remoteSlot, { conn, deviceName }>
   const peers = new Map();
@@ -127,11 +140,19 @@
     if (!window.isSecureContext) {
       els.httpsWarning.classList.remove('hidden');
     }
+    updateCompressUi();
+    updateAutoCopyUi();
 
     const params = new URLSearchParams(window.location.search);
     const urlRoom = sanitizeRoomCode(params.get('room'));
-    const hashRoom = sanitizeRoomCode(window.location.hash.replace(/^#/, ''));
+    const rawHash = window.location.hash || '';
+    const hashRoom = rawHash.startsWith('#autobeam=')
+      ? ''
+      : sanitizeRoomCode(rawHash.replace(/^#/, ''));
     const savedRoom = sanitizeRoomCode(localStorage.getItem(ROOM_STORAGE_KEY));
+
+    // Preserve #autobeam=... across applyRoomCode so checkAutoBeamHash can consume it
+    const pendingAutoBeam = rawHash.startsWith('#autobeam=') ? rawHash : '';
 
     roomCode =
       urlRoom.length === 6
@@ -143,6 +164,10 @@
             : generateRoomCode();
     applyRoomCode(roomCode, false);
 
+    if (pendingAutoBeam) {
+      handleAutoBeamPayload(pendingAutoBeam);
+    }
+
     if ('serviceWorker' in navigator && window.isSecureContext) {
       navigator.serviceWorker.register('sw.js').catch(() => {});
     }
@@ -152,9 +177,10 @@
     roomCode = newCode;
     localStorage.setItem(ROOM_STORAGE_KEY, roomCode);
 
-    // Keep ?room=CODE in URL so iOS "Add to Home Screen" preserves pairing automatically
+    // Keep ?room=CODE in URL (and strip any one-shot hash) so iOS "Add to Home Screen" preserves pairing
     const nextUrl = new URL(window.location.href);
     nextUrl.searchParams.set('room', roomCode);
+    nextUrl.hash = '';
     window.history.replaceState({}, '', nextUrl.toString());
 
     const formatted = formatRoomCode(roomCode);
@@ -432,8 +458,67 @@
     }
   }
 
-  async function sendImageBlob(blob, fileName = 'photo.png') {
-    if (!blob) return;
+  function compressImageForTransfer(blob, fileName) {
+    if (!compressEnabled) {
+      return Promise.resolve({ blob, fileName });
+    }
+    // Keep already-small PNG diagrams/stickers untouched so transparency stays intact
+    if (blob.type === 'image/png' && blob.size <= 500 * 1024) {
+      return Promise.resolve({ blob, fileName });
+    }
+
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        if (!w || !h) {
+          resolve({ blob, fileName });
+          return;
+        }
+
+        const longest = Math.max(w, h);
+        if (longest > MAX_IMAGE_DIMENSION) {
+          const scale = MAX_IMAGE_DIMENSION / longest;
+          w = Math.round(w * scale);
+          h = Math.round(h * scale);
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+
+        canvas.toBlob(
+          (compressed) => {
+            const isHeic = /heic|heif/i.test(blob.type) || /\.(heic|heif)$/i.test(fileName);
+            if (!compressed || (compressed.size >= blob.size && !isHeic)) {
+              resolve({ blob, fileName });
+              return;
+            }
+            const baseName = (fileName || 'photo').replace(/\.[^.]+$/, '');
+            resolve({ blob: compressed, fileName: `${baseName}.jpg` });
+          },
+          'image/jpeg',
+          JPEG_QUALITY
+        );
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve({ blob, fileName });
+      };
+      img.src = url;
+    });
+  }
+
+  async function sendImageBlob(rawBlob, rawFileName = 'photo.png') {
+    if (!rawBlob) return;
+    const { blob, fileName } = await compressImageForTransfer(rawBlob, rawFileName);
     const id = `clip-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const openConns = getOpenConnections();
 
@@ -515,6 +600,58 @@
     });
   }
 
+  async function attemptAutoCopy(id, btnEl, isRetry = false) {
+    const item = clipStore.get(id);
+    if (!item) return false;
+
+    try {
+      if (item.type === 'text') {
+        await navigator.clipboard.writeText(item.text);
+      } else {
+        if (!window.ClipboardItem || !navigator.clipboard?.write) {
+          return false;
+        }
+        const clipItem = new ClipboardItem({ 'image/png': item.pngBlobPromise });
+        await navigator.clipboard.write([clipItem]);
+      }
+
+      if (pendingAutoCopyId === id) pendingAutoCopyId = null;
+      navigator.vibrate?.([25, 40, 25]);
+      if (btnEl) {
+        const origHtml = btnEl.dataset.origLabel || btnEl.textContent;
+        btnEl.dataset.origLabel = origHtml;
+        btnEl.classList.add('copied');
+        btnEl.textContent =
+          item.type === 'image' ? '✓ Auto-Copied! Paste in Notes' : '✓ Auto-Copied Text!';
+        setTimeout(() => {
+          btnEl.classList.remove('copied');
+          btnEl.textContent = origHtml;
+        }, 3500);
+      }
+      showToast('Auto-copied to clipboard!');
+      return true;
+    } catch (_) {
+      pendingAutoCopyId = id;
+      item.copyBtnEl = btnEl;
+      if (!isRetry) {
+        showToast('Clip arrived — tap anywhere here to auto-copy');
+      }
+      return false;
+    }
+  }
+
+  async function flushPendingAutoCopy(e) {
+    if (!pendingAutoCopyId) return;
+    if (e?.type === 'pointerdown' && e.target?.closest?.('.copy-clip-btn, .save-file-btn, input')) {
+      return;
+    }
+    const id = pendingAutoCopyId;
+    const item = clipStore.get(id);
+    if (item) {
+      await attemptAutoCopy(id, item.copyBtnEl, true);
+    }
+  }
+
   async function copyClipToSystemClipboard(id, btnEl) {
     const item = clipStore.get(id);
     if (!item) return;
@@ -531,6 +668,7 @@
         await navigator.clipboard.write([clipItem]);
       }
 
+      if (pendingAutoCopyId === id) pendingAutoCopyId = null;
       navigator.vibrate?.(25);
       const origHtml = btnEl.dataset.origLabel || btnEl.textContent;
       btnEl.dataset.origLabel = origHtml;
@@ -705,6 +843,10 @@
     if (!existingCardEl) {
       els.clipList.prepend(cardEl);
     }
+
+    if (!isSelf && autoCopyEnabled) {
+      attemptAutoCopy(id, copyBtn, false);
+    }
   }
 
   function addTextClipCard({ id, text, sender, isSelf }) {
@@ -738,6 +880,10 @@
 
     cardEl.append(metaRow, bodyEl, actions);
     els.clipList.prepend(cardEl);
+
+    if (!isSelf && autoCopyEnabled) {
+      attemptAutoCopy(id, copyBtn, false);
+    }
   }
 
   /* ---------------- Screen Wake Lock (Study Mode) ---------------- */
@@ -905,6 +1051,48 @@
     applyRoomCode(generateRoomCode(), true);
   });
 
+  function updateCompressUi() {
+    if (!els.compressBtn) return;
+    els.compressBtn.classList.toggle('active', compressEnabled);
+    els.compressIcon.textContent = compressEnabled ? '⚡' : '🖼️';
+    els.compressLabel.textContent = compressEnabled ? 'Compress: On' : 'Compress: Off';
+  }
+
+  function toggleCompress() {
+    compressEnabled = !compressEnabled;
+    localStorage.setItem(COMPRESS_STORAGE_KEY, compressEnabled ? '1' : '0');
+    updateCompressUi();
+    showToast(
+      compressEnabled
+        ? 'Compression On (~200–400 KB fast photos)'
+        : 'Compression Off (sending original full size)'
+    );
+  }
+
+  function updateAutoCopyUi() {
+    if (!els.autoCopyBtn) return;
+    els.autoCopyBtn.classList.toggle('active', autoCopyEnabled);
+    els.autoCopyLabel.textContent = autoCopyEnabled ? 'Auto-Copy: On' : 'Auto-Copy: Off';
+  }
+
+  function toggleAutoCopy() {
+    autoCopyEnabled = !autoCopyEnabled;
+    localStorage.setItem(AUTOCOPY_STORAGE_KEY, autoCopyEnabled ? '1' : '0');
+    if (!autoCopyEnabled) pendingAutoCopyId = null;
+    updateAutoCopyUi();
+    showToast(
+      autoCopyEnabled
+        ? 'Auto-Copy On: incoming clips copy straight to clipboard'
+        : 'Auto-Copy Off: tap Copy manually'
+    );
+  }
+
+  if (els.compressBtn) {
+    els.compressBtn.addEventListener('click', toggleCompress);
+  }
+  if (els.autoCopyBtn) {
+    els.autoCopyBtn.addEventListener('click', toggleAutoCopy);
+  }
   els.wakeLockBtn.addEventListener('click', toggleWakeLock);
 
   // Instant recovery when unlocking iPhone or returning to Samsung floating window
@@ -921,6 +1109,44 @@
     }
   });
 
+  async function handleAutoBeamPayload(hashStr) {
+    try {
+      const encoded = hashStr.slice('#autobeam='.length);
+      if (!encoded) return;
+
+      // Clean hash from URL bar immediately
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.hash = '';
+      window.history.replaceState({}, '', cleanUrl.toString());
+
+      const b64 = decodeURIComponent(encoded).replace(/\s+/g, '');
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: 'image/jpeg' });
+      showToast('Connecting to tablet to beam shared photo…');
+
+      // Wait up to 8s for WebRTC DataChannel to open on fresh launch
+      const deadline = Date.now() + 8000;
+      while (getOpenConnections().length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      await sendImageBlob(blob, 'shared-photo.jpg');
+    } catch (_) {
+      showToast('Could not read shared photo payload');
+    }
+  }
+
+  window.addEventListener('hashchange', () => {
+    if ((window.location.hash || '').startsWith('#autobeam=')) {
+      handleAutoBeamPayload(window.location.hash);
+    }
+  });
+
+  window.addEventListener('focus', flushPendingAutoCopy);
+  document.addEventListener('pointerdown', flushPendingAutoCopy);
   window.addEventListener('online', () => startPeerAtSlot(1));
 
   initRoom();
