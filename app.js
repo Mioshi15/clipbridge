@@ -34,6 +34,13 @@
     emptyState: document.getElementById('emptyState'),
     clearFeedBtn: document.getElementById('clearFeedBtn'),
     httpsWarning: document.getElementById('httpsWarning'),
+    apkDownloadBanner: document.getElementById('apkDownloadBanner'),
+    nativeSetupCard: document.getElementById('nativeSetupCard'),
+    nativeSetupDesc: document.getElementById('nativeSetupDesc'),
+    nativeSetupActions: document.getElementById('nativeSetupActions'),
+    nativeAllReadyBadge: document.getElementById('nativeAllReadyBadge'),
+    nativeBatteryBtn: document.getElementById('nativeBatteryBtn'),
+    nativeAccessBtn: document.getElementById('nativeAccessBtn'),
     compressBtn: document.getElementById('compressBtn'),
     compressIcon: document.getElementById('compressIcon'),
     compressLabel: document.getElementById('compressLabel'),
@@ -53,9 +60,12 @@
   let peer = null;
   let reconnectTimer = null;
   let discoveryTimer = null;
+  let heartbeatTimer = null;
   let wakeLockSentinel = null;
+  let silentAudioEl = null;
   let wantWakeLock = false;
   let pendingAutoCopyId = null;
+  const outboundQueue = [];
   let compressEnabled = localStorage.getItem(COMPRESS_STORAGE_KEY) !== '0';
   let autoCopyEnabled = localStorage.getItem(AUTOCOPY_STORAGE_KEY) !== '0';
 
@@ -67,6 +77,8 @@
   const clipStore = new Map();
 
   const myDeviceName = detectDeviceName();
+  const isNativeAndroidApp =
+    typeof window.ClipBridgeNative === 'object' && window.ClipBridgeNative !== null;
 
   function detectDeviceName() {
     const ua = navigator.userAgent || '';
@@ -105,6 +117,9 @@
   function setStatus(state, text) {
     els.statusDot.dataset.state = state;
     els.statusText.textContent = text;
+    if (isNativeAndroidApp) {
+      try { window.ClipBridgeNative.onStatusChanged(text); } catch (_) {}
+    }
   }
 
   function refreshConnectionStatus() {
@@ -142,6 +157,7 @@
     }
     updateCompressUi();
     updateAutoCopyUi();
+    setupNativeAndroidUi();
 
     const params = new URLSearchParams(window.location.search);
     const urlRoom = sanitizeRoomCode(params.get('room'));
@@ -171,6 +187,18 @@
     if ('serviceWorker' in navigator && window.isSecureContext) {
       navigator.serviceWorker.register('sw.js').catch(() => {});
     }
+
+    // Hold a Web Lock so Chromium resists freezing this tab in the background
+    if (navigator.locks && navigator.locks.request) {
+      navigator.locks.request('clipbridge_keepalive', () => new Promise(() => {})).catch(() => {});
+    }
+
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = setInterval(() => {
+      for (const conn of getOpenConnections()) {
+        try { conn.send({ type: 'ping', ts: Date.now() }); } catch (_) {}
+      }
+    }, 4000);
   }
 
   function applyRoomCode(newCode, notify = true) {
@@ -186,6 +214,9 @@
     const formatted = formatRoomCode(roomCode);
     els.roomCodeDisplay.textContent = formatted;
     els.modalRoomCode.textContent = formatted;
+    if (isNativeAndroidApp) {
+      try { window.ClipBridgeNative.onRoomChanged(formatted); } catch (_) {}
+    }
     renderQrCode(nextUrl.toString());
 
     if (notify) {
@@ -303,10 +334,12 @@
       const existing = peers.get(slot);
       if (existing && existing.conn && existing.conn.open) continue;
 
-      // Higher slot initiates to lower slot, or if completely alone probe lower/higher gently
       if (mySlot > slot || peers.size === 0) {
         const targetId = peerIdForSlot(roomCode, slot);
-        const conn = peer.connect(targetId, { reliable: true });
+        const conn = peer.connect(targetId, {
+          reliable: true,
+          metadata: { initiator: mySlot },
+        });
         setupDataConnection(conn);
       }
     }
@@ -319,8 +352,10 @@
     conn.on('open', () => {
       const prev = peers.get(remoteSlot);
       if (prev && prev.conn && prev.conn !== conn && prev.conn.open) {
-        // Tie-breaker so we don't keep duplicate bidirectional channels
-        if (mySlot < remoteSlot) {
+        // Symmetric tie-breaker using initiator slot so both sides always keep the same channel
+        const newInit = conn.metadata?.initiator ?? 0;
+        const prevInit = prev.conn.metadata?.initiator ?? 0;
+        if (newInit <= prevInit) {
           try { conn.close(); } catch (_) {}
           return;
         }
@@ -330,6 +365,7 @@
       peers.set(remoteSlot, { conn, deviceName: prev?.deviceName || 'Peer' });
       conn.send({ type: 'hello', deviceName: myDeviceName });
       refreshConnectionStatus();
+      flushOutboundQueue();
     });
 
     conn.on('data', (msg) => handlePeerMessage(remoteSlot, conn, msg));
@@ -357,6 +393,7 @@
 
   function handlePeerMessage(remoteSlot, conn, msg) {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'ping') return;
 
     if (msg.type === 'hello') {
       const entry = peers.get(remoteSlot);
@@ -444,7 +481,9 @@
 
     addTextClipCard({ id, text, sender: `${myDeviceName} (You)`, isSelf: true });
     if (openConns.length === 0) {
-      showToast('Added locally — open room on other device to beam live');
+      enqueueOutbound({ kind: 'text', id, text });
+      discoverOtherSlots();
+      showToast('Queued — will send automatically as soon as peer connects');
     } else {
       showToast('Sent to paired device');
     }
@@ -532,9 +571,38 @@
     });
 
     if (openConns.length === 0) {
-      showToast('No peer awake yet — open room on your other device');
+      enqueueOutbound({ kind: 'image', id, blob, fileName });
+      discoverOtherSlots();
+      showToast('Queued — will beam automatically as soon as peer wakes');
       return;
     }
+
+    await transmitImageToConnections(id, blob, fileName, openConns);
+  }
+
+  function enqueueOutbound(entry) {
+    outboundQueue.push(entry);
+    if (outboundQueue.length > 5) outboundQueue.shift();
+  }
+
+  async function flushOutboundQueue() {
+    if (outboundQueue.length === 0) return;
+    const openConns = getOpenConnections();
+    if (openConns.length === 0) return;
+
+    const items = outboundQueue.splice(0, outboundQueue.length);
+    for (const item of items) {
+      if (item.kind === 'text') {
+        for (const conn of openConns) {
+          conn.send({ type: 'clip-text', id: item.id, text: item.text, sender: myDeviceName });
+        }
+      } else if (item.kind === 'image') {
+        await transmitImageToConnections(item.id, item.blob, item.fileName, openConns);
+      }
+    }
+  }
+
+  async function transmitImageToConnections(id, blob, fileName, openConns) {
 
     const buffer = await blob.arrayBuffer();
     const totalBytes = buffer.byteLength;
@@ -600,12 +668,33 @@
     });
   }
 
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('FileReader error'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function writeClipViaNativeAndroid(item) {
+    if (item.type === 'text') {
+      window.ClipBridgeNative.copyText(item.text);
+    } else {
+      const pngBlob = await item.pngBlobPromise;
+      const dataUrl = await blobToDataUrl(pngBlob);
+      window.ClipBridgeNative.copyImagePngBase64(dataUrl);
+    }
+  }
+
   async function attemptAutoCopy(id, btnEl, isRetry = false) {
     const item = clipStore.get(id);
     if (!item) return false;
 
     try {
-      if (item.type === 'text') {
+      if (isNativeAndroidApp) {
+        await writeClipViaNativeAndroid(item);
+      } else if (item.type === 'text') {
         await navigator.clipboard.writeText(item.text);
       } else {
         if (!window.ClipboardItem || !navigator.clipboard?.write) {
@@ -657,7 +746,9 @@
     if (!item) return;
 
     try {
-      if (item.type === 'text') {
+      if (isNativeAndroidApp) {
+        await writeClipViaNativeAndroid(item);
+      } else if (item.type === 'text') {
         await navigator.clipboard.writeText(item.text);
       } else {
         if (!window.ClipboardItem || !navigator.clipboard?.write) {
@@ -886,35 +977,52 @@
     }
   }
 
-  /* ---------------- Screen Wake Lock (Study Mode) ---------------- */
+  /* ---------------- Screen & Background Keep-Alive (Study Mode) ---------------- */
+
+  function setSilentAudioKeepAlive(enable) {
+    if (enable) {
+      if (!silentAudioEl) {
+        // Tiny valid 1-sample silent WAV loop prevents Android Chrome from freezing backgrounded tab
+        silentAudioEl = new Audio(
+          'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA'
+        );
+        silentAudioEl.loop = true;
+        silentAudioEl.volume = 0.01;
+      }
+      silentAudioEl.play().catch(() => {});
+    } else if (silentAudioEl) {
+      try { silentAudioEl.pause(); } catch (_) {}
+    }
+  }
 
   async function requestWakeLock() {
+    wantWakeLock = true;
+    setSilentAudioKeepAlive(true);
+    updateWakeLockUi(true);
     if (!('wakeLock' in navigator)) {
-      showToast('Screen Wake Lock not supported on this browser');
       return;
     }
     try {
       wakeLockSentinel = await navigator.wakeLock.request('screen');
-      wantWakeLock = true;
-      updateWakeLockUi(true);
       wakeLockSentinel.addEventListener('release', () => {
         if (!wantWakeLock) updateWakeLockUi(false);
       });
-    } catch (_) {
-      showToast('Could not keep screen awake');
-    }
+    } catch (_) {}
   }
 
   async function toggleWakeLock() {
-    if (wantWakeLock && wakeLockSentinel) {
+    if (wantWakeLock) {
       wantWakeLock = false;
-      try { await wakeLockSentinel.release(); } catch (_) {}
-      wakeLockSentinel = null;
+      setSilentAudioKeepAlive(false);
+      if (wakeLockSentinel) {
+        try { await wakeLockSentinel.release(); } catch (_) {}
+        wakeLockSentinel = null;
+      }
       updateWakeLockUi(false);
-      showToast('Screen sleep restored');
+      showToast('Background keep-alive turned off');
     } else {
       await requestWakeLock();
-      if (wantWakeLock) showToast('Study Mode: screen stays awake');
+      showToast('Awake On: keeps connection alive in background');
     }
   }
 
@@ -1085,6 +1193,55 @@
         ? 'Auto-Copy On: incoming clips copy straight to clipboard'
         : 'Auto-Copy Off: tap Copy manually'
     );
+  }
+
+  function setupNativeAndroidUi() {
+    if (isNativeAndroidApp) {
+      els.wakeLockBtn?.classList.add('hidden');
+      els.apkDownloadBanner?.classList.add('hidden');
+      els.nativeSetupCard?.classList.remove('hidden');
+
+      els.nativeBatteryBtn?.addEventListener('click', () => {
+        try { window.ClipBridgeNative.requestBatteryExemption(); } catch (_) {}
+      });
+      els.nativeAccessBtn?.addEventListener('click', () => {
+        try { window.ClipBridgeNative.openAccessibilitySettings(); } catch (_) {}
+      });
+
+      refreshNativePermissionsUi();
+      window.onClipBridgeNativeUpdate = refreshNativePermissionsUi;
+    } else if (/Android/i.test(navigator.userAgent || '')) {
+      els.apkDownloadBanner?.classList.remove('hidden');
+    }
+  }
+
+  function refreshNativePermissionsUi() {
+    if (!isNativeAndroidApp) return;
+    let batteryOk = false;
+    let accessOk = false;
+    try { batteryOk = !!window.ClipBridgeNative.isIgnoringBatteryOptimizations(); } catch (_) {}
+    try { accessOk = !!window.ClipBridgeNative.isAccessibilityEnabled(); } catch (_) {}
+
+    if (els.nativeBatteryBtn) {
+      els.nativeBatteryBtn.classList.toggle('active', batteryOk);
+      els.nativeBatteryBtn.textContent = batteryOk
+        ? '✓ 1. Battery Unrestricted'
+        : '1. Allow Background Battery';
+    }
+    if (els.nativeAccessBtn) {
+      els.nativeAccessBtn.classList.toggle('active', accessOk);
+      els.nativeAccessBtn.textContent = accessOk
+        ? '✓ 2. Background Clipboard On'
+        : '2. Allow Background Clipboard';
+    }
+
+    const bothReady = batteryOk && accessOk;
+    els.nativeAllReadyBadge?.classList.toggle('hidden', !bothReady);
+    if (els.nativeSetupDesc) {
+      els.nativeSetupDesc.textContent = bothReady
+        ? 'Background mode is active! You can switch full-screen to Samsung Notes—photos sent from your iPhone copy straight onto your clipboard automatically.'
+        : 'Tap both buttons once so Samsung One UI lets ClipBridge copy photos to your clipboard while you stay full-screen in Samsung Notes:';
+    }
   }
 
   if (els.compressBtn) {

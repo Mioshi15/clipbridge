@@ -42,6 +42,33 @@
       <strong>HTTPS required for 1-tap clipboard:</strong> Mobile browsers block direct clipboard access over plain <code>http://</code>. Host these static files on HTTPS (GitHub/Cloudflare Pages) or use the included <code>serve_https.py</code> script. File sending &amp; press-to-copy still work here.
     </div>
 
+    <!-- Android Browser Banner: 1-tap Download of Native Background APK -->
+    <div class="native-banner hidden" id="apkDownloadBanner">
+      <div class="native-banner-text">
+        <strong>📲 Stay full-screen in Samsung Notes</strong>
+        <span>Install the tiny Android receiver app so incoming iPhone photos copy straight to your clipboard in the background.</span>
+      </div>
+      <a
+        class="apk-download-btn"
+        href="https://github.com/Mioshi15/clipbridge/releases/latest/download/ClipBridge.apk"
+      >Download .APK</a>
+    </div>
+
+    <!-- Native Android App One-Time Background Permissions Checklist -->
+    <div class="native-setup-card hidden" id="nativeSetupCard">
+      <div class="native-setup-header">
+        <strong id="nativeSetupTitle">Android Background Mode</strong>
+        <span class="native-pill-ok hidden" id="nativeAllReadyBadge">✓ Ready for Notes</span>
+      </div>
+      <p class="native-setup-desc" id="nativeSetupDesc">
+        Enable these once so Samsung One UI lets ClipBridge copy photos to your clipboard while you write full-screen in Samsung Notes:
+      </p>
+      <div class="native-setup-actions" id="nativeSetupActions">
+        <button class="toggle-pill" id="nativeBatteryBtn" type="button">1. Allow Background Battery</button>
+        <button class="toggle-pill" id="nativeAccessBtn" type="button">2. Allow Background Clipboard</button>
+      </div>
+    </div>
+
     <!-- Primary Send Actions -->
     <section class="send-panel">
       <div class="action-grid">

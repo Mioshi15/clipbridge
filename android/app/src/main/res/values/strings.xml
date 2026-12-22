@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ClipBridge</string>
+    <string name="accessibility_service_label">ClipBridge Background Clipboard</string>
+    <string name="accessibility_service_desc">Allows ClipBridge to place incoming photos from your iPhone directly onto your Samsung clipboard while you stay full-screen in Samsung Notes. Does not read screen content.</string>
+</resources>
