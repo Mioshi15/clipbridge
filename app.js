@@ -19,6 +19,8 @@
     copyLinkBtn: document.getElementById('copyLinkBtn'),
     joinRoomForm: document.getElementById('joinRoomForm'),
     joinRoomInput: document.getElementById('joinRoomInput'),
+    inlineJoinForm: document.getElementById('inlineJoinForm'),
+    inlineJoinInput: document.getElementById('inlineJoinInput'),
     newRoomBtn: document.getElementById('newRoomBtn'),
     pasteSendBtn: document.getElementById('pasteSendBtn'),
     photoInput: document.getElementById('photoInput'),
@@ -128,9 +130,17 @@
 
     const params = new URLSearchParams(window.location.search);
     const urlRoom = sanitizeRoomCode(params.get('room'));
+    const hashRoom = sanitizeRoomCode(window.location.hash.replace(/^#/, ''));
     const savedRoom = sanitizeRoomCode(localStorage.getItem(ROOM_STORAGE_KEY));
 
-    roomCode = urlRoom.length === 6 ? urlRoom : savedRoom.length === 6 ? savedRoom : generateRoomCode();
+    roomCode =
+      urlRoom.length === 6
+        ? urlRoom
+        : hashRoom.length === 6
+          ? hashRoom
+          : savedRoom.length === 6
+            ? savedRoom
+            : generateRoomCode();
     applyRoomCode(roomCode, false);
 
     if ('serviceWorker' in navigator && window.isSecureContext) {
@@ -799,7 +809,11 @@
       return;
     }
     // If pasting text outside an input field, beam immediately
-    if (document.activeElement !== els.textInput && document.activeElement !== els.joinRoomInput) {
+    if (
+      document.activeElement !== els.textInput &&
+      document.activeElement !== els.joinRoomInput &&
+      document.activeElement !== els.inlineJoinInput
+    ) {
       const text = e.clipboardData?.getData('text/plain');
       if (text && text.trim()) {
         e.preventDefault();
@@ -872,6 +886,20 @@
     applyRoomCode(cleaned, true);
     closeModal();
   });
+
+  if (els.inlineJoinForm) {
+    els.inlineJoinForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const cleaned = sanitizeRoomCode(els.inlineJoinInput.value);
+      if (cleaned.length !== 6) {
+        showToast('Enter a 6-character room code');
+        return;
+      }
+      els.inlineJoinInput.value = '';
+      els.inlineJoinInput.blur();
+      applyRoomCode(cleaned, true);
+    });
+  }
 
   els.newRoomBtn.addEventListener('click', () => {
     applyRoomCode(generateRoomCode(), true);

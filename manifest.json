@@ -2,7 +2,6 @@
   "name": "ClipBridge — Live P2P Clipboard",
   "short_name": "ClipBridge",
   "description": "Direct peer-to-peer photo and text clipboard between iPhone and Samsung Tablet.",
-  "start_url": "./",
   "display": "standalone",
   "background_color": "#0b1120",
   "theme_color": "#0f172a",

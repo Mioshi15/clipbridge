@@ -88,9 +88,20 @@
         <div class="empty-icon">📋</div>
         <p class="empty-title">Ready to beam photos &amp; text</p>
         <p class="empty-desc">
-          Open this same room on your <strong>iPhone</strong> and <strong>Samsung Tablet</strong>. Photos sent here copy straight to your clipboard as uncompressed PNG—ready to paste directly into Samsung Notes.
+          Match the 6-character <strong>ROOM</strong> code on your <strong>iPhone</strong> and <strong>Samsung Tablet</strong> once—each app remembers it automatically after that.
         </p>
-        <button class="outline-btn" id="openPairEmptyBtn" type="button">Show QR / Pairing Code</button>
+        <form class="join-room-form inline-join-form" id="inlineJoinForm">
+          <input
+            type="text"
+            id="inlineJoinInput"
+            maxlength="7"
+            placeholder="Enter other device's code"
+            autocapitalize="characters"
+            autocomplete="off"
+          />
+          <button type="submit" class="small-primary-btn">Join Room</button>
+        </form>
+        <button class="outline-btn" id="openPairEmptyBtn" type="button">Show QR Code</button>
       </div>
 
       <div class="clip-list" id="clipList"></div>
