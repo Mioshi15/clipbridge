@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ClipBridge" />
+  <title>ClipBridge — Live P2P Clipboard</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
+  <link rel="apple-touch-icon" href="icon.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="dropZone">
+    <!-- Top Compact Status Bar (fits Samsung One UI Pop-up Window) -->
+    <header class="topbar">
+      <div class="brand-status">
+        <span class="status-dot" id="statusDot" data-state="connecting"></span>
+        <div>
+          <h1 class="brand-title">ClipBridge</h1>
+          <p class="status-text" id="statusText">Starting P2P…</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="chip-btn" id="wakeLockBtn" type="button" title="Keep screen awake while reviewing">
+          <span class="chip-icon" id="wakeLockIcon">🌙</span>
+          <span class="chip-label" id="wakeLockLabel">Awake: Off</span>
+        </button>
+        <button class="room-pill" id="pairBtn" type="button" title="Pair iPhone &amp; Samsung Tablet">
+          <span class="room-code-label">ROOM</span>
+          <strong id="roomCodeDisplay">------</strong>
+        </button>
+      </div>
+    </header>
+
+    <!-- Insecure HTTP Warning Banner (only shown on non-HTTPS LAN IPs) -->
+    <div class="warning-banner hidden" id="httpsWarning">
+      <strong>HTTPS required for 1-tap clipboard:</strong> Mobile browsers block direct clipboard access over plain <code>http://</code>. Host these static files on HTTPS (GitHub/Cloudflare Pages) or use the included <code>serve_https.py</code> script. File sending &amp; press-to-copy still work here.
+    </div>
+
+    <!-- Primary Send Actions -->
+    <section class="send-panel">
+      <div class="action-grid">
+        <button class="primary-btn" id="pasteSendBtn" type="button">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="8" y="2" width="8" height="4" rx="1" ry="1"></rect>
+            <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
+            <path d="M12 11v6"></path>
+            <path d="M9 14l3-3 3 3"></path>
+          </svg>
+          <span>Paste &amp; Send</span>
+        </button>
+
+        <label class="secondary-btn" for="photoInput">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+            <circle cx="8.5" cy="8.5" r="1.5"></circle>
+            <polyline points="21 15 16 10 5 21"></polyline>
+          </svg>
+          <span>Send Photo</span>
+        </label>
+        <input id="photoInput" type="file" accept="image/*" multiple class="sr-only" />
+      </div>
+
+      <form class="text-send-form" id="textForm">
+        <input
+          type="text"
+          id="textInput"
+          placeholder="Or paste / type text, link, or image here…"
+          autocomplete="off"
+        />
+        <button type="submit" class="send-inline-btn" aria-label="Send text">Send</button>
+      </form>
+    </section>
+
+    <!-- Live Shared Clipboard Stream -->
+    <main class="feed-section">
+      <div class="feed-header">
+        <h2>Live Clips</h2>
+        <button class="text-btn hidden" id="clearFeedBtn" type="button">Clear</button>
+      </div>
+
+      <div class="empty-state" id="emptyState">
+        <div class="empty-icon">📋</div>
+        <p class="empty-title">Ready to beam photos &amp; text</p>
+        <p class="empty-desc">
+          Open this same room on your <strong>iPhone</strong> and <strong>Samsung Tablet</strong>. Photos sent here copy straight to your clipboard as uncompressed PNG—ready to paste directly into Samsung Notes.
+        </p>
+        <button class="outline-btn" id="openPairEmptyBtn" type="button">Show QR / Pairing Code</button>
+      </div>
+
+      <div class="clip-list" id="clipList"></div>
+    </main>
+
+    <!-- Drag & Drop Overlay -->
+    <div class="drop-overlay hidden" id="dropOverlay">
+      <div class="drop-box">Drop image to beam immediately</div>
+    </div>
+  </div>
+
+  <!-- Pairing Modal -->
+  <div class="modal-backdrop hidden" id="pairModal" role="dialog" aria-modal="true" aria-labelledby="pairModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="pairModalTitle">Pair Your Devices</h2>
+        <button class="icon-close-btn" id="closePairBtn" type="button" aria-label="Close">&times;</button>
+      </div>
+
+      <p class="modal-subtitle">
+        Scan with your other device's camera or enter the same 6-character code once. Both devices remember this room automatically.
+      </p>
+
+      <div class="qr-box" id="qrContainer"></div>
+
+      <div class="code-box">
+        <span class="code-value" id="modalRoomCode">------</span>
+        <button class="small-btn" id="copyLinkBtn" type="button">Copy Pair Link</button>
+      </div>
+
+      <form class="join-room-form" id="joinRoomForm">
+        <input
+          type="text"
+          id="joinRoomInput"
+          maxlength="7"
+          placeholder="Enter other device's code"
+          autocapitalize="characters"
+          autocomplete="off"
+        />
+        <button type="submit" class="small-primary-btn">Join</button>
+      </form>
+
+      <div class="modal-footer">
+        <button class="text-btn" id="newRoomBtn" type="button">Generate New Room Code</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast hidden" id="toast"></div>
+
+  <!-- PeerJS (WebRTC DataChannel signaling) & QR Generator -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
