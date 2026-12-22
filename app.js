@@ -1210,7 +1210,9 @@
 
       refreshNativePermissionsUi();
       window.onClipBridgeNativeUpdate = refreshNativePermissionsUi;
-    } else if (/Android/i.test(navigator.userAgent || '')) {
+    } else if (/iPhone/i.test(navigator.userAgent || '')) {
+      els.apkDownloadBanner?.classList.add('hidden');
+    } else {
       els.apkDownloadBanner?.classList.remove('hidden');
     }
   }
